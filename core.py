@@ -274,42 +274,101 @@ def run_scan(settings=None):
     if settings is None: settings = load_settings()
     tf_name = settings["tf"]
     cfg     = TF_CONFIG.get(tf_name, TF_CONFIG["1h"])
-    cols    = build_columns(cfg["prefix"])
     weights = load_weights()
 
-    payload = {
-        "filter":[
-            {"left":"exchange","operation":"equal","right":"MEXC"},
-            {"left":"is_primary","operation":"equal","right":True},
-        ],
-        "columns":cols,
-        "sort":{"sortBy":f"volume_change{cfg['prefix']}","sortOrder":"desc"},
-        "range":[0,500], "resolution":cfg["res"],
-    }
+    # ── Sütun stratejisi ──────────────────────────────────────────────────────
+    # TradingView Scanner'da:
+    #   - Teknik göstergeler (RSI, MACD, ATR, ADX, SMA, EMA, BB, CCI, Mom)
+    #     "resolution" parametresiyle seçilen TF'te hesaplanır → prefix gerekmez
+    #   - Ham veri (close, volume, change, high, low) her zaman günlük döner
+    #     → doğru TF için "close|60", "volume|60" gibi prefix şart
+    #   - 1D seçilince prefix yok, zaten günlük
+    #
+    # Prefix'li sütunlar 400 verirse: TF bazlı alternatif sütun adları dene.
+    # TV bazı hesap tiplerinde farklı kabul ediyor.
+
+    p   = cfg["prefix"]   # örn: "|60"  ya da ""
+    res = cfg["res"]
+
+    # Teknik göstergeler: resolution ile geliyor, prefix yok
+    # Ham veriler: prefix ile
+    cols_primary = [
+        "name",
+        f"close{p}",           # fiyat
+        f"change{p}",          # % değişim
+        f"volume{p}",          # hacim
+        f"volume_change{p}",   # hacim değişim %
+        "RSI",                 # RSI(14)       — resolution ile ✓
+        "MACD.macd",           # MACD          — resolution ile ✓
+        "MACD.signal",         # Signal        — resolution ile ✓
+        "Mom",                 # Momentum      — resolution ile ✓
+        "SMA50",               # SMA50         — resolution ile ✓
+        "ADX",                 # ADX           — resolution ile ✓
+        "ADX+DI",              # DI+           — resolution ile ✓
+        "ADX-DI",              # DI-           — resolution ile ✓
+        "ATR",                 # ATR(14)       — resolution ile ✓
+        "EMA8",                # EMA8          — resolution ile ✓
+        "EMA21",               # EMA21         — resolution ile ✓
+        "BB.upper",            # BB Upper      — resolution ile ✓
+        "BB.lower",            # BB Lower      — resolution ile ✓
+        f"high{p}",            # yüksek
+        f"low{p}",             # düşük
+        "CCI20",               # CCI           — resolution ile ✓
+    ]
+
+    # Fallback: prefix olmadan, tüm göstergeler resolution ile gelir
+    # (ham veri günlük olacak ama teknik göstergeler doğru TF'te)
+    cols_fallback = [
+        "name","close","change","volume","volume_change",
+        "RSI","MACD.macd","MACD.signal","Mom","SMA50",
+        "ADX","ADX+DI","ADX-DI","ATR","EMA8","EMA21",
+        "BB.upper","BB.lower","high","low","CCI20",
+    ]
+
     sess = requests.Session()
     sess.headers.update(TV_HEADERS)
-    r = sess.post(TV_SCAN_URL, json=payload, timeout=30)
-    if r.status_code==400:
-        payload["columns"]=build_columns("")
-        payload["sort"]={"sortBy":"volume_change","sortOrder":"desc"}
-        r = sess.post(TV_SCAN_URL, json=payload, timeout=30)
-    r.raise_for_status()
 
-    raw=r.json().get("data",[])
-    signals=[]
+    def make_payload(cols):
+        sort_col = f"volume_change{p}" if p and cols == cols_primary else "volume_change"
+        return {
+            "filter":[
+                {"left":"exchange","operation":"equal","right":"MEXC"},
+                {"left":"is_primary","operation":"equal","right":True},
+            ],
+            "columns": cols,
+            "sort":    {"sortBy": sort_col, "sortOrder":"desc"},
+            "range":   [0, 500],
+            "resolution": res,   # ← TÜM göstergeler bu TF'te hesaplanır
+        }
+
+    # Önce prefix'li dene
+    r = sess.post(TV_SCAN_URL, json=make_payload(cols_primary), timeout=30)
+
+    if r.status_code == 400:
+        # Prefix desteklenmiyorsa prefix'siz dene
+        # Teknik göstergeler yine de resolution'a göre gelir (RSI 5m, MACD 5m vs)
+        # Sadece fiyat/hacim/değişim verileri günlük olacak (kaçınılmaz kısıt)
+        r = sess.post(TV_SCAN_URL, json=make_payload(cols_fallback), timeout=30)
+
+    r.raise_for_status()
+    raw = r.json().get("data", [])
+    signals = []
+    cols_len = len(cols_primary)   # her iki listede de 21 sütun var
+
     for item in raw:
-        d=item.get("d",[])
-        while len(d)<len(cols): d.append(None)
-        price=safe_float(d[1])
-        if price<=0: continue
-        sig=compute_signal(d,weights)
+        d = item.get("d", [])
+        while len(d) < cols_len: d.append(None)
+        price = safe_float(d[1])
+        if price <= 0: continue
+        sig = compute_signal(d, weights)
         if sig is None: continue
         if settings.get("pine_only") and not sig["all_positive"]: continue
-        if sig["conditions_met"]<settings.get("min_cond",4): continue
-        sig["_tf"]=tf_name; sig["_res"]=cfg["res"]
+        if sig["conditions_met"] < settings.get("min_cond", 4): continue
+        sig["_tf"]  = tf_name
+        sig["_res"] = res
         signals.append(sig)
 
-    price_map={s["sym"]:s["price"] for s in signals}
-    closed = close_signals(price_map)
-    signals.sort(key=lambda x:(x["all_positive"],x["ml_prob"]),reverse=True)
+    price_map = {s["sym"]: s["price"] for s in signals}
+    closed    = close_signals(price_map)
+    signals.sort(key=lambda x: (x["all_positive"], x["ml_prob"]), reverse=True)
     return signals, closed
